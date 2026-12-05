@@ -22,13 +22,13 @@ core/feature_store.py (SQLite WAL + 乐观锁 CAS + 规范 SHA-256 摘要)
 | 表名 | 核心主键与锁字段 | 职责 |
 | --- | --- | --- |
 | `schema_versions` | `(namespace, version)` + `lock_version` | 保存 v1/v2/v3 特征 Schema、半开生效窗、字段映射、`schema_digest` 与冲突原因 |
-| `ad_events` | `event_id` + `(ad_id, event_ts)` 索引 | 存储带事件发生时间戳的曝光、点击、转化日志，供 PIT 严格时间窗回溯 |
+| `ad_events` | `event_id` + `(ad_id, event_ts)` / `(ad_id, ingest_ts)` 双索引 | 存储带事件发生时间戳与入库墙钟的曝光、点击、转化日志；事件时间 `event_ts` 防未来穿越，入库时间 `ingest_ts` 支撑晚到补录的双时间轴可见性截断 |
 | `feature_transform_cache` | `cache_key` + `schema_digest` + `config_digest` | 摘要绑定的跨版本特征转换缓存，版本或配置变动后标记 `INVALIDATED` |
 | `welford_stats` | `(namespace, feature_name)` | 持久化在线样本数、均值、二阶中心矩 `m2` 及极值，支持 Chan 归并 |
 | `drift_alerts` | `alert_id` | 持久化特征级 PSI/CSI 漂移告警记录及严重等级 |
 | `fallback_switches` | `namespace` + `lock_version` | 持久化当前降级熔断档位（`FULL_FEATURES` / `LIGHT_FEATURES` / `STATIC_CATEGORY_PRIOR`） |
 | `calibration_state` | `namespace` | 持久化拟合后的温度标量 `temperature` 及校准前后 ECE |
-| `decision_receipts` | `receipt_id` + `digest_hash` | 持久化单次竞价降级兜底决策单与版本血缘台账 |
+| `decision_receipts` | `receipt_id` + `digest_hash` | 持久化单次竞价降级兜底决策单、版本血缘台账、签发墙钟 `issued_at`、可见性截断 `visibility_cutoff_ts`、当时可见事件 ID 清单 `visible_event_ids_json`、原始请求快照 `raw_request_json` 与重放状态 `replay_status` |
 
 ## 3. 降级状态机与跨模块传播
 
@@ -37,11 +37,25 @@ core/feature_store.py (SQLite WAL + 乐观锁 CAS + 规范 SHA-256 摘要)
 
 ## 4. 命令行与 HTTP API 契约
 
+### 双时间轴历史可见性与决策单重放（晚到补录治理）
+
+历史特征同时受两条时间轴约束，二者不可互相替代：
+
+1. **事件时间轴（`event_ts`）**：业务事件真实发生时刻，始终强制 `event_ts < request_ts`，阻断未来穿越（TRAP-42）。
+2. **入库时间轴（`ingest_ts`）**：事件进入特征库的墙钟时刻，决定某一评估时刻“当时是否可见”。
+
+两条评估口径严格隔离、互不改写：
+
+- **新竞价评估（`LIVE_ALLOWED_LATE_ARRIVAL`）**：入库可见性上界为评估发起的当前墙钟。晚到补录事件只要在本次评估前入库、且事件时间在请求前（由事件时间轴保证），即在 `late_arrival.allowed_ingest_delay_sec` 允许时限内被吸收，同一请求可据此算出新出价；新评估只签发新决策单，从不回写旧单。
+- **旧单原样重放（`REPLAY_VISIBILITY_CUTOFF`）**：以决策单固化的 `visibility_cutoff_ts`（签发墙钟）为入库上界，仅重放 `visible_event_ids` 中的可见事件；晚于签发墙钟入库的补录被显式排除并计入 `late_ingest_excluded_count`，重放结果与原单逐字段比对（出价、决策动作、Logit、概率、梯队、PIT 血缘签名），结论回写 `replay_status`（`REPLAYED_MATCHED` / `REPLAYED_DIVERGED`），重放全程不签发新单、不改写原单出价与依据。
+- **不可原样重放（`NOT_REPLAYABLE`）**：未固化原始请求快照或可见性截断墙钟的历史旧单（含旧库迁移数据），显式标记并给出 `replay_block_reason`，禁止用当前数据补算冒充原单。
+
 ### CLI 子命令（`python3 -m ad_feature_bridge.cli`）
 - `demo`：引导基础 v1/v2 Schema 与历史日志，执行正常竞价评分、Schema v3 推进及旧缓存作废重算。
 - `degraded`：注入未来穿越日志、高缺失请求、OOD 极端请求与分布漂移样本，验证全链路降级兜底。
 - `register-schema --schema-file <path> [--strict-overlap]`：注册 Schema 并检测生效窗重叠。
-- `evaluate --request-json <json-or-file> [--bootstrap]`：单条竞价请求七阶段完整评估。
+- `evaluate --request-json <json-or-file> [--bootstrap]`：单条竞价请求七阶段完整评估（吸收允许时限内补录并签发可重放决策单）。
+- `replay-receipt --receipt-id <id>`：按签发时可见历史原样重放旧决策单并核验；无可见依据旧单返回 `NOT_REPLAYABLE`。
 - `drift-check --baseline-file <path> --current-file <path> [--apply-fallback]`：PSI/CSI 漂移核验与可选自动熔断。
 - `toggle-fallback --tier <tier> --expected-lock <int>`：基于乐观锁手动切换降级档位。
 
@@ -53,4 +67,5 @@ core/feature_store.py (SQLite WAL + 乐观锁 CAS + 规范 SHA-256 摘要)
 - `POST /api/evaluate`：执行实时竞价特征适配、降级与校准评估并落库决策单。
 - `POST /api/drift/check`：批次分布漂移评估并可选联动全局熔断。
 - `GET /api/fallback/switch`、`POST /api/fallback/toggle`：读取与乐观锁切换降级开关（陈旧锁返回 HTTP 409）。
-- `GET /api/receipts`、`GET /api/ledger/summary`：查询持久化决策单与汇总台账。
+- `GET /api/receipts`、`GET /api/receipts/{receipt_id}`、`POST /api/receipts/replay`：查询持久化决策单、查询单条决策单（含双时间轴重放状态与可见依据）、按签发时可见历史原样重放并核验（无依据旧单返回 `NOT_REPLAYABLE`）。
+- `GET /api/ledger/summary`：查询汇总台账。

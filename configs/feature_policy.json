@@ -9,6 +9,10 @@
     "smoothing_alpha_cvr": 1.0,
     "smoothing_beta_cvr": 39.0
   },
+  "late_arrival": {
+    "allowed_ingest_delay_sec": 3600,
+    "exclude_replays": true
+  },
   "compat_units": {
     "bid_floor_fen_to_yuan": 0.01,
     "dwell_ms_to_sec": 0.001,

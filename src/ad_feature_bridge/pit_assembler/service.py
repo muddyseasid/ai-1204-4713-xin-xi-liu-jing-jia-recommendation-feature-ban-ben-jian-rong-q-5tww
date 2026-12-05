@@ -37,6 +37,7 @@ class PitAssemblerService:
         request_ts: int,
         short_window_sec: int | None = None,
         long_window_sec: int | None = None,
+        visibility_cutoff_ts: float | None = None,
     ) -> PitFeatureBundle:
         pit_cfg = self._policy.get("pit_windows", {})
         query = PitQueryRequest(
@@ -47,6 +48,9 @@ class PitAssemblerService:
             request_ts=int(request_ts),
             short_window_sec=int(short_window_sec or pit_cfg.get("short_sec", 3600)),
             long_window_sec=int(long_window_sec or pit_cfg.get("long_sec", 86400)),
+            visibility_cutoff_ts=(
+                float(visibility_cutoff_ts) if visibility_cutoff_ts is not None else None
+            ),
         )
         return self._engine.assemble(query)
 

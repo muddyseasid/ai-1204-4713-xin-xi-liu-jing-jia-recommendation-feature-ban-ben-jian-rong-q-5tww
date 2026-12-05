@@ -36,6 +36,13 @@ PYTHONPATH=src python3 -m ad_feature_bridge.cli demo
 PYTHONPATH=src python3 -m ad_feature_bridge.cli degraded
 ```
 
+晚到补录事件的双时间轴治理（新评估吸收时限内补录、旧单按签发墙钟原样重放、无依据旧单标记不可重放）见 `tests/test_pit_dual_timeline.py` 与 `tests/test_decision_replay.py`，或对已落库决策单执行：
+
+```bash
+PYTHONPATH=src python3 -m ad_feature_bridge.cli --db-path data/ad_feature_bridge.sqlite3 \
+  replay-receipt --receipt-id <receipt_id>
+```
+
 ### 3. 启动标准库 HTTP 诊断服务
 
 ```bash

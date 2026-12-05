@@ -77,6 +77,9 @@ CREATE TABLE IF NOT EXISTS ad_events (
 
 CREATE INDEX IF NOT EXISTS idx_ad_events_ad_ts ON ad_events(ad_id, event_ts);
 CREATE INDEX IF NOT EXISTS idx_ad_events_cat_ts ON ad_events(category, event_ts);
+-- 双时间轴可见性检索：事件时间 event_ts 描述业务发生时刻，入库时间 ingest_ts
+-- 描述进入特征库的墙钟时刻；重放旧单时必须同时满足二者才属于“签发时可见”。
+CREATE INDEX IF NOT EXISTS idx_ad_events_ad_ingest ON ad_events(ad_id, ingest_ts);
 
 CREATE TABLE IF NOT EXISTS feature_transform_cache (
     cache_key TEXT PRIMARY KEY,
@@ -156,9 +159,37 @@ CREATE TABLE IF NOT EXISTS decision_receipts (
     bid_ecpm REAL NOT NULL,
     digest_hash TEXT NOT NULL,
     payload_json TEXT NOT NULL,
+    -- 双时间轴重放治理：签发墙钟时刻、当时可见事件 ID 清单、原始请求快照与重放状态。
+    issued_at REAL,
+    visibility_cutoff_ts REAL,
+    visible_event_ids_json TEXT NOT NULL DEFAULT '[]',
+    raw_request_json TEXT,
+    replay_status TEXT NOT NULL DEFAULT 'NOT_REPLAYABLE',
+    replay_block_reason TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_receipts_request ON decision_receipts(request_id);
 """
+
+
+# 依赖重放治理列的索引单独维护：旧库需先完成 ALTER 补列后才能创建，
+# 否则在仅有旧版 decision_receipts 结构的库上 executescript 会因缺列失败。
+_REPLAY_INDEX_DDL = """
+CREATE INDEX IF NOT EXISTS idx_receipts_replay ON decision_receipts(replay_status);
+"""
+
+
+# 既有库（早于双时间轴重放治理）可能缺少决策单重放列，按幂等方式补齐并回填默认状态，
+# 使没有留下当时可见依据的历史旧单显式标记为不可原样重放，绝不允许拿当前数据补算冒充。
+_LEGACY_RECEIPT_COLUMN_DEFAULTS: dict[str, str] = {
+    "issued_at": "REAL",
+    "visibility_cutoff_ts": "REAL",
+    "visible_event_ids_json": "TEXT NOT NULL DEFAULT '[]'",
+    "raw_request_json": "TEXT",
+    "replay_status": "TEXT NOT NULL DEFAULT 'NOT_REPLAYABLE'",
+    "replay_block_reason": "TEXT NOT NULL DEFAULT ''",
+}
 
 
 class FeatureStore:
@@ -177,7 +208,22 @@ class FeatureStore:
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.executescript(SCHEMA_DDL)
+            self._migrate_legacy_receipt_columns()
+            # 补列完成后再建立依赖 replay_status 的索引
+            self._conn.executescript(_REPLAY_INDEX_DDL)
             self._conn.commit()
+
+    def _migrate_legacy_receipt_columns(self) -> None:
+        """对早于重放治理的旧库幂等补列；无可见依据的旧单保持 NOT_REPLAYABLE。"""
+        existing = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(decision_receipts)").fetchall()
+        }
+        for column, decl in _LEGACY_RECEIPT_COLUMN_DEFAULTS.items():
+            if column not in existing:
+                self._conn.execute(
+                    f"ALTER TABLE decision_receipts ADD COLUMN {column} {decl}"  # noqa: S608
+                )
 
     def close(self) -> None:
         with self._lock:

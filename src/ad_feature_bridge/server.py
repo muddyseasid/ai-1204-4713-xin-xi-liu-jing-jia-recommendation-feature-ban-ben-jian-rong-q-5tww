@@ -28,6 +28,8 @@ ROUTE_CATALOG: list[dict[str, str]] = [
     {"method": "GET", "path": "/api/fallback/switch", "summary": "读取当前命名空间持久化降级熔断开关"},
     {"method": "POST", "path": "/api/fallback/toggle", "summary": "基于乐观锁切换全局降级档位"},
     {"method": "GET", "path": "/api/receipts", "summary": "查询持久化降级兜底决策单列表"},
+    {"method": "GET", "path": "/api/receipts/{receipt_id}", "summary": "查询单条决策单（含双时间轴重放状态与可见依据）"},
+    {"method": "POST", "path": "/api/receipts/replay", "summary": "按签发时可见历史原样重放旧决策单并比对，无依据旧单标记不可重放"},
     {"method": "GET", "path": "/api/ledger/summary", "summary": "汇总决策单降级分布与最新血缘摘要"},
 ]
 
@@ -129,6 +131,31 @@ def dispatch_request(
             limit = int(query.get("limit", ["50"])[0])
             receipts = runtime.digest.list_receipts(namespace=ns, limit=limit)
             return HTTPStatus.OK, {"namespace": ns, "receipts": receipts}
+
+        if verb == "GET" and path.startswith("/api/receipts/"):
+            receipt_id = path.rsplit("/", 1)[-1]
+            receipt = runtime.digest.get_receipt(receipt_id)
+            if receipt is None:
+                return HTTPStatus.NOT_FOUND, {
+                    "error": "receipt_not_found",
+                    "receipt_id": receipt_id,
+                }
+            return HTTPStatus.OK, {"receipt": receipt}
+
+        if verb == "POST" and path == "/api/receipts/replay":
+            receipt_id = str(payload.get("receipt_id", "")).strip()
+            if not receipt_id:
+                return HTTPStatus.BAD_REQUEST, {
+                    "error": "invalid_request",
+                    "detail": "receipt_id is required",
+                }
+            try:
+                return HTTPStatus.OK, runtime.replay_receipt(receipt_id)
+            except KeyError as exc:
+                return HTTPStatus.NOT_FOUND, {
+                    "error": "receipt_not_found",
+                    "detail": str(exc),
+                }
 
         if verb == "GET" and path == "/api/ledger/summary":
             ns = query.get("namespace", [runtime.namespace])[0]

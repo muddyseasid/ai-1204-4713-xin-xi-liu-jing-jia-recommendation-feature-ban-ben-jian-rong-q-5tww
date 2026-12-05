@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -77,20 +78,45 @@ class BridgeRuntime:
             "fallback_switch": switch_state.to_dict(),
         }
 
+    def _late_arrival_cutoff(self, request_ts: int) -> float | None:
+        """新评估口径的入库可见性上界（与 ingest_ts 同量纲的墙钟秒）。
+
+        语义：评估发起的当前墙钟时刻，只吸收“此刻之前”已入库的事件。
+        晚到补录事件只要在本次评估前入库，且其事件时间 ``event_ts < request_ts``
+        （由 PIT 引擎严格保证），即属于允许时限内可见并被新评估吸收；
+        评估之后才入库的补录不可能进入本次评估。旧单原样重放则改用签发时
+        固化的墙钟上界，两套口径互不改写。返回 None 表示不施加入库截断。
+        """
+        late_cfg = self.policy.get("late_arrival", {})
+        if late_cfg.get("allowed_ingest_delay_sec") is None:
+            return None
+        return time.time()
+
     def evaluate_request(
         self,
         raw_request: dict[str, Any],
         target_version: str | None = None,
         policy_override: dict[str, Any] | None = None,
+        visibility_cutoff_ts: float | None = None,
+        persist_receipt: bool = True,
     ) -> dict[str, Any]:
-        """执行完整七阶段实时竞价请求评估，输出跨版本特征与降级决策单。"""
+        """执行完整七阶段实时竞价请求评估，输出跨版本特征与降级决策单。
+
+        ``visibility_cutoff_ts`` 为 None 时走新评估口径：吸收允许时限内的补录事件；
+        显式传入时走旧单原样重放口径：严格按签发墙钟截断入库可见性。
+        ``persist_receipt=False`` 用于重放，避免重放动作产生新决策单或改写台账。
+        """
         ns = str(raw_request.get("namespace", self.namespace))
+        effective_cutoff = visibility_cutoff_ts
+        if effective_cutoff is None:
+            effective_cutoff = self._late_arrival_cutoff(int(raw_request["request_ts"]))
         pit_bundle = self.pit.assemble_for_request(
             request_id=str(raw_request["request_id"]),
             ad_id=str(raw_request["ad_id"]),
             user_id=str(raw_request["user_id"]),
             category=str(raw_request.get("category", "default")),
             request_ts=int(raw_request["request_ts"]),
+            visibility_cutoff_ts=effective_cutoff,
         )
         adapted = self.compat.adapt_request(
             request=raw_request,
@@ -107,12 +133,24 @@ class BridgeRuntime:
             max_abs_z=standardized.max_abs_z,
         )
         eval_result = self.evaluator.evaluate_single(eval_input)
-        receipt = self.digest.record_decision(
-            adapted=adapted,
-            pit_bundle=pit_bundle,
-            plan=plan,
-            evaluation=eval_result,
-        )
+        if persist_receipt:
+            receipt = self.digest.record_decision(
+                adapted=adapted,
+                pit_bundle=pit_bundle,
+                plan=plan,
+                evaluation=eval_result,
+                raw_request=dict(raw_request),
+            )
+        else:
+            # 重放路径不签发新单：仅以重放构件组装只读回执视图，绝不写库、不改写旧单。
+            receipt = self.digest._engine.issue_receipt(
+                adapted=adapted,
+                pit_bundle=pit_bundle,
+                plan=plan,
+                evaluation=eval_result,
+                raw_request=None,
+                persist=False,
+            )
         return {
             "namespace": ns,
             "pit_bundle": pit_bundle.to_dict(),
@@ -121,6 +159,69 @@ class BridgeRuntime:
             "fallback_plan": plan.to_dict(),
             "bid_evaluation": eval_result.to_dict(),
             "decision_receipt": receipt.to_dict(),
+            "evaluation_mode": (
+                "REPLAY_VISIBILITY_CUTOFF" if visibility_cutoff_ts is not None
+                else "LIVE_ALLOWED_LATE_ARRIVAL"
+            ),
+        }
+
+    def replay_receipt(self, receipt_id: str) -> dict[str, Any]:
+        """按决策单签发时可见的历史原样重放，并与原单逐字段比对。
+
+        - 有可见依据（原始请求快照 + 可见性截断墙钟）的单子：以签发墙钟为入库上界
+          重新拼装 PIT，晚到补录事件被显式排除并计数，重放结论回写重放状态。
+        - 没有留下当时可见依据的旧单：直接标记 NOT_REPLAYABLE，禁止用当前数据补算。
+        重放全程 ``persist_receipt=False``，不会产生新决策单，也不会互相改写。
+        """
+        context = self.digest.get_receipt_replay_context(receipt_id)
+        if context is None:
+            raise KeyError(f"decision receipt not found: {receipt_id}")
+
+        # 旧库迁移而来、或未固化可见依据的旧单：明确不可原样重放。
+        # 冷启动单的可见事件集合允许为空，但原始请求快照与可见性截断墙钟必须齐备。
+        if context["raw_request"] is None or context["visibility_cutoff_ts"] is None:
+            reason = context["replay_block_reason"] or (
+                "missing_visible_evidence_snapshot_cannot_replay_from_current_data"
+            )
+            result = self.digest.build_not_replayable_result(
+                receipt_id=receipt_id,
+                request_id=context["request_id"],
+                reason=reason,
+                original=context["payload"],
+            )
+            return {"replay_result": result.to_dict()}
+
+        cutoff = float(context["visibility_cutoff_ts"])
+        replayed = self.evaluate_request(
+            dict(context["raw_request"]),
+            visibility_cutoff_ts=cutoff,
+            persist_receipt=False,
+        )
+        # 重放 PIT 实际可见事件必须与原单固化的可见集合完全一致
+        replay_visible = list(replayed["pit_bundle"]["visible_event_ids"])
+        late_excluded = int(replayed["pit_bundle"]["late_ingest_excluded_count"])
+        if sorted(replay_visible) != sorted(context["visible_event_ids"]):
+            result = self.digest.build_not_replayable_result(
+                receipt_id=receipt_id,
+                request_id=context["request_id"],
+                reason="visible_event_set_drift: stored_evidence_no_longer_matches_store",
+                original=context["payload"],
+            )
+            return {"replay_result": result.to_dict()}
+
+        result = self.digest.compare_replay_outcome(
+            context=context,
+            replayed=replayed,
+            late_ingest_excluded_count=late_excluded,
+        )
+        return {
+            "replay_result": result.to_dict(),
+            "replayed_output": {
+                "pit_bundle": replayed["pit_bundle"],
+                "bid_evaluation": replayed["bid_evaluation"],
+                "decision_receipt": replayed["decision_receipt"],
+                "evaluation_mode": replayed["evaluation_mode"],
+            },
         }
 
     def run_demo_scenario(self) -> dict[str, Any]:
@@ -262,6 +363,12 @@ def build_parser() -> argparse.ArgumentParser:
     tg.add_argument("--tier", required=True, choices=["FULL_FEATURES", "LIGHT_FEATURES", "STATIC_CATEGORY_PRIOR"])
     tg.add_argument("--expected-lock", required=True, type=int, help="当前已知 lock_version")
     tg.add_argument("--reason", default="cli_manual_toggle", help="切换原因")
+
+    rp = sub.add_parser(
+        "replay-receipt",
+        help="按决策单签发时可见历史原样重放并核验；无可见依据旧单标记不可重放",
+    )
+    rp.add_argument("--receipt-id", required=True, help="待重放的决策单 receipt_id")
     return parser
 
 
@@ -316,6 +423,12 @@ def main(argv: list[str] | None = None) -> int:
                 result = {"fallback_switch": switch.to_dict()}
             except OptimisticLockConflict as exc:
                 print(json.dumps({"error": "optimistic_lock_conflict", "detail": str(exc)}, ensure_ascii=False))
+                return 2
+        elif args.command == "replay-receipt":
+            try:
+                result = runtime.replay_receipt(args.receipt_id)
+            except KeyError as exc:
+                print(json.dumps({"error": "receipt_not_found", "detail": str(exc)}, ensure_ascii=False))
                 return 2
         else:
             parser.error(f"Unknown command: {args.command}")

@@ -125,7 +125,13 @@ class PitAssemblerEngine:
         return ctr_prior, cvr_prior, ecpm_prior
 
     def assemble(self, query: PitQueryRequest) -> PitFeatureBundle:
-        """按严格 event_ts < query.request_ts 边界拼装双窗口 PIT 统计特征。"""
+        """按严格双时间轴边界拼装双窗口 PIT 统计特征。
+
+        事件时间边界始终为 ``event_ts < request_ts``（TRAP-42 防未来穿越）；
+        当 ``visibility_cutoff_ts`` 非空时（旧决策单原样重放），再叠加
+        ``ingest_ts < visibility_cutoff_ts`` 的入库可见性边界，确保只还原
+        签发墙钟时刻真正可见的历史，晚到补录事件不得改写旧单。
+        """
         pit_cfg = self.policy.get("pit_windows", {})
         short_sec = int(query.short_window_sec or pit_cfg.get("short_sec", 3600))
         long_sec = int(query.long_window_sec or pit_cfg.get("long_sec", 86400))
@@ -140,17 +146,31 @@ class PitAssemblerEngine:
 
         long_start = int(query.request_ts) - long_sec
         short_start = int(query.request_ts) - short_sec
+        # event_ts 为秒级业务事件时间；ingest_ts 为入库墙钟（time.time() 秒），二者同量纲。
+        cutoff = float(query.visibility_cutoff_ts) if query.visibility_cutoff_ts is not None else None
 
-        # SQL 层直接施加 event_ts < query.request_ts 物理边界，防止未来日志进入内存聚合
-        historical_rows = self.store.query_all(
-            """
-            SELECT event_id, ad_id, user_id, category, event_type, event_ts, bid_yuan
-            FROM ad_events
-            WHERE ad_id = ? AND event_ts >= ? AND event_ts < ?
-            ORDER BY event_ts ASC, event_id ASC
-            """,
-            (query.ad_id, long_start, int(query.request_ts)),
-        )
+        # SQL 层直接施加 event_ts < query.request_ts 物理边界，防止未来日志进入内存聚合；
+        # 重放口径下再施加 ingest_ts < cutoff 入库可见性边界，阻断晚到补录改写旧单。
+        if cutoff is None:
+            historical_rows = self.store.query_all(
+                """
+                SELECT event_id, ad_id, user_id, category, event_type, event_ts, bid_yuan, ingest_ts
+                FROM ad_events
+                WHERE ad_id = ? AND event_ts >= ? AND event_ts < ?
+                ORDER BY event_ts ASC, event_id ASC
+                """,
+                (query.ad_id, long_start, int(query.request_ts)),
+            )
+        else:
+            historical_rows = self.store.query_all(
+                """
+                SELECT event_id, ad_id, user_id, category, event_type, event_ts, bid_yuan, ingest_ts
+                FROM ad_events
+                WHERE ad_id = ? AND event_ts >= ? AND event_ts < ? AND ingest_ts < ?
+                ORDER BY event_ts ASC, event_id ASC
+                """,
+                (query.ad_id, long_start, int(query.request_ts), float(cutoff)),
+            )
 
         # 独立统计被阻断的未来事件数，用于审计可观测性，绝不参与任何特征值计算
         future_row = self.store.query_one(
@@ -162,6 +182,20 @@ class PitAssemblerEngine:
             (query.ad_id, int(query.request_ts)),
         )
         blocked_future = int(future_row["cnt"]) if future_row is not None else 0
+
+        # 事件时间合法（落在请求前的窗口内）但入库晚于签发墙钟的补录事件，
+        # 单独计数用于审计；它们在新评估口径下可见，在旧单重放口径下必须排除。
+        late_excluded = 0
+        if cutoff is not None:
+            late_row = self.store.query_one(
+                """
+                SELECT COUNT(1) AS cnt
+                FROM ad_events
+                WHERE ad_id = ? AND event_ts >= ? AND event_ts < ? AND ingest_ts >= ?
+                """,
+                (query.ad_id, long_start, int(query.request_ts), float(cutoff)),
+            )
+            late_excluded = int(late_row["cnt"]) if late_row is not None else 0
 
         short_stats, _ = aggregate_window_events(
             events=historical_rows,
@@ -184,7 +218,8 @@ class PitAssemblerEngine:
             fallback_bid=1.20,
         )
 
-        # 签名只依赖真正参与计算的过去事件集合，不包含 blocked_future_count
+        # 签名只依赖真正参与计算的过去事件集合，不包含 blocked_future_count；
+        # 纳入可见性截断墙钟，使“同请求、不同可见集合”必然得到不同血缘签名。
         used_ids = [str(row["event_id"]) for row in historical_rows]
         lineage_sig = compute_canonical_digest(
             {
@@ -192,6 +227,7 @@ class PitAssemblerEngine:
                 "request_ts": int(query.request_ts),
                 "short_sec": short_sec,
                 "long_sec": long_sec,
+                "visibility_cutoff_ts": float(cutoff) if cutoff is not None else None,
                 "used_event_ids": used_ids,
             }
         )
@@ -210,6 +246,9 @@ class PitAssemblerEngine:
             blocked_future_count=blocked_future,
             latest_used_event_ts=latest_used,
             lineage_signature=lineage_sig,
+            visible_event_ids=used_ids,
+            visibility_cutoff_ts=float(cutoff) if cutoff is not None else None,
+            late_ingest_excluded_count=late_excluded,
         )
 
     def count_events(self, ad_id: str | None = None) -> int:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 
@@ -36,7 +36,12 @@ class AdEventRecord:
 
 @dataclass(frozen=True)
 class PitQueryRequest:
-    """实时竞价请求对应的 Point-in-Time 统计特征查询。"""
+    """实时竞价请求对应的 Point-in-Time 统计特征查询。
+
+    ``visibility_cutoff_ts`` 为入库时间（墙钟）上界：仅 ``ingest_ts < cutoff``
+    的事件属于该时刻“已可见”的历史。为 ``None`` 时不施加入库可见性截断，
+    代表吸收全部当前已入库（含允许时限内补录）事件的新评估口径。
+    """
 
     request_id: str
     ad_id: str
@@ -45,6 +50,7 @@ class PitQueryRequest:
     request_ts: int
     short_window_sec: int = 3600
     long_window_sec: int = 86400
+    visibility_cutoff_ts: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -83,6 +89,11 @@ class PitFeatureBundle:
     blocked_future_count: int
     latest_used_event_ts: int | None
     lineage_signature: str
+    # 双时间轴可见性：本次拼装实际纳入的事件 ID（签发时可见依据），
+    # 以及入库可见性截断墙钟；被可见性截断的补录事件单独计数，绝不静默丢弃。
+    visible_event_ids: list[str] = field(default_factory=list)
+    visibility_cutoff_ts: float | None = None
+    late_ingest_excluded_count: int = 0
 
     def to_feature_map(self) -> dict[str, float]:
         return {
